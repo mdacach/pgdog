@@ -4095,6 +4095,40 @@ pub(crate) mod test {
         assert_eq!(server.stats().get_state(), State::ForceClose);
     }
 
+    #[tokio::test]
+    async fn test_localized_fatal_error_sets_force_close() {
+        // A locale configuration might make PostgreSQL return translated error
+        // messages. We need to make sure to rely on the unlocalized severity
+        // when handling errors.
+        let (pgdog, mut postgres) = tokio::io::duplex(4096);
+        let mut server = Server::default();
+        server.stream = Some(Stream::memory(pgdog));
+
+        let mut payload = Payload::named('E');
+        for (code, value) in [
+            (b'S', "FATALE"), // "FATAL" in Italian.
+            (b'V', "FATAL"),  // 'V' is never localized, though.
+            (b'C', "57P01"),
+            (
+                b'M',
+                "interruzione della connessione su comando dell'amministratore",
+            ),
+        ] {
+            payload.put_u8(code);
+            payload.put_string(value);
+        }
+        payload.put_u8(0);
+        postgres.write_all(&payload.freeze()).await.unwrap();
+
+        let err = server.read().await.unwrap_err();
+        let Error::ExecutionError(error) = err else {
+            panic!("expected ExecutionError, got {err:?}");
+        };
+        assert_eq!(error.severity, "FATAL");
+        assert!(server.is_force_close());
+        assert_eq!(server.stats().get_state(), State::ForceClose);
+    }
+
     // -------------------------------------------------------
     // Extended anonymous mode integration tests
     // -------------------------------------------------------

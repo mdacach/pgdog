@@ -3,14 +3,26 @@ use std::fmt::Display;
 
 use std::time::Duration;
 
+use tracing::warn;
+
 use super::prelude::*;
 use crate::{net::c_string_buf, state::State};
 
 use crate::frontend::Error as FrontendError;
 
+/// Possible severities for an error (or notice) in the Postgres protocol.
+///
+/// See: <https://www.postgresql.org/docs/current/protocol-error-fields.html>
+const SEVERITIES: [&str; 8] = [
+    "ERROR", "FATAL", "PANIC", "WARNING", "NOTICE", "DEBUG", "INFO", "LOG",
+];
+
 /// ErrorResponse (B) message.
 #[derive(Debug, Clone)]
 pub(crate) struct ErrorResponse {
+    /// The severity of the error. This value is expected to always be in
+    /// English, but very unexpected scenarios might mean it has been localized
+    /// to another language instead.
     pub(crate) severity: String,
     pub(crate) code: String,
     pub(crate) message: String,
@@ -420,12 +432,30 @@ impl FromBytes for ErrorResponse {
 
         let mut error_response = ErrorResponse::default();
 
+        // The error's severity requires extra care because it might
+        // come localized instead of in English.
+        let mut severity_in_english = None;
+        let mut severity_localized = None;
+
         while bytes.has_remaining() {
             let field = bytes.get_u8() as char;
             let value = c_string_buf(&mut bytes);
 
             match field {
-                'S' => error_response.severity = value,
+                // Note here that the error's severity is read from 'V' (instead
+                // of 'S'). That's because the 'S' value sent by PostgreSQL can
+                // be localized and thus translated.
+                //
+                // 'V' is always present since PostgreSQL 9.6 (released in 2016
+                // and the previous version reaching end of support in 2021), so
+                // it's fair to expect it. But at the same time, other servers
+                // might not be following the protocol to the letter. To protect
+                // against that we fallback into using (the possibly-translated)
+                // 'S' if 'V' is not present.
+                //
+                // See: <https://www.postgresql.org/docs/current/protocol-error-fields.html>
+                'V' => severity_in_english = Some(value),
+                'S' => severity_localized = Some(value),
                 'C' => error_response.code = value,
                 'M' => error_response.message = value,
                 'D' => error_response.detail = Some(value),
@@ -435,6 +465,33 @@ impl FromBytes for ErrorResponse {
                 'L' => error_response.line = Some(value),
                 'R' => error_response.routine = Some(value),
                 _ => continue,
+            }
+        }
+
+        match severity_in_english {
+            Some(s) => error_response.severity = s,
+            None => {
+                if let Some(lc) = severity_localized {
+                    // Note that this unexpected case means that codepaths that
+                    // compare the error's severity with the expected English word
+                    // might mis-behave, because the severity can be translated and
+                    // might not match.
+                    if !SEVERITIES.contains(&lc.as_str()) {
+                        warn!(
+                            r#"server sent no untranslated severity (field 'V'), using "{lc}" (field 'S'), which may be translated [code: {}]"#,
+                            error_response.code
+                        );
+                    }
+                    error_response.severity = lc;
+                } else {
+                    // In the rare case where no severity is provided
+                    // whatsoever, we keep the default value for an error
+                    // response.
+                    warn!(
+                        r#"server sent no severity (field 'S' or 'V'), assuming "{}" [code: {}]"#,
+                        error_response.severity, error_response.code
+                    );
+                }
             }
         }
 
